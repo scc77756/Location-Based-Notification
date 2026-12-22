@@ -1,0 +1,33 @@
+name: TW Stock After-Hours Top 5
+
+on:
+  schedule:
+    # UTC 08:15 = 台灣時間 16:15（週一至週五執行，確保三大法人資料已公布）
+    - cron: '15 8 * * 1-5'
+  # 允許在 GitHub 網頁上手動點擊測試
+  workflow_dispatch:
+
+jobs:
+  run-picker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: 下載專案程式碼
+        uses: actions/checkout@v4
+
+      - name: 設定 Python 環境
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安裝相依套件
+        run: |
+          pip install requests
+
+      - name: 執行盤後隔日開高選股
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python after_hours_picker.py
