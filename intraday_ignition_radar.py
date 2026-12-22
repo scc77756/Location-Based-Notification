@@ -39,7 +39,7 @@ MORN_MIN_PCT = 2.5
 MORN_MAX_PCT = 5.5
 MORN_MAX_VWAP_DIST = 2.0
 
-# 模組 B：盤中急拉點火偵測參數（量縮盤可調為 JUMP=1.2, SPIKE=2.0）
+# 模組 B：盤中急拉點火偵測參數
 IGNITION_JUMP_PCT = 1.5
 IGNITION_MIN_DELTA_VOL = 150
 IGNITION_VOL_SPIKE_RATIO = 2.5
@@ -51,23 +51,36 @@ ACCUM_MIN_PCT = 1.5
 ACCUM_MAX_PCT = 7.0
 ACCUM_MIN_VWAP_DIST = 0.3
 ACCUM_MAX_VWAP_DIST = 2.5
-ACCUM_TREND_GAIN_PCT = 0.8   # 近 4 輪（約 6~8 分鐘）累計推升 >= 0.8%
-ACCUM_MIN_DELTA_VOL = 200    # 近 4 輪合計新增成交量 >= 200 張
+ACCUM_TREND_GAIN_PCT = 0.8
+ACCUM_MIN_DELTA_VOL = 200
 ACCUM_COOLDOWN_MINUTES = 45
 
 # 模組 D：跌深反彈（搶價差）偵測參數
-REBOUND_MIN_DROP_PCT = -4.0   # 盤中最低點至少曾跌 >= 4.0%
-REBOUND_MIN_BOUNCE_PCT = 1.2  # 現價必須從當日最低點反彈 >= 1.2%
-REBOUND_CUR_MIN_PCT = -6.0    # 當下跌幅下限（避開快跌停的極弱勢股）
-REBOUND_CUR_MAX_PCT = -1.0    # 當下跌幅上限（保留回到平盤的價差空間）
-REBOUND_MIN_DELTA_VOL = 100   # 近 1 輪（約 2 分鐘）新增量 >= 100 張
+REBOUND_MIN_DROP_PCT = -4.0
+REBOUND_MIN_BOUNCE_PCT = 1.2
+REBOUND_CUR_MIN_PCT = -6.0
+REBOUND_CUR_MAX_PCT = -1.0
+REBOUND_MIN_DELTA_VOL = 100
 REBOUND_COOLDOWN_MINUTES = 45
+
+# 模組 E：大盤（加權指數 tse_t00.tw）大漲/大跌偵測參數
+MARKET_SYMBOL = "tse_t00.tw"
+MARKET_SURGE_POINTS = 100.0        # 近 2~3 輪（約 4~6 分鐘）急拉/急殺 >= 100 點
+MARKET_BIG_UP_LEVELS = [300, 500, 800]     # 當日大漲門檻（依序只通知一次）
+MARKET_BIG_DOWN_LEVELS = [-300, -500, -800] # 當日大跌門檻（依序只通知一次）
+MARKET_COOLDOWN_MINUTES = 25       # 大盤急拉/急殺警報冷卻時間（分鐘）
 # ==========================================
 
 stock_history = {}
 alert_cooldown = {}
 accumulation_cooldown = {}
 rebound_cooldown = {}
+
+# 大盤專屬狀態紀錄
+market_history = deque(maxlen=4)
+market_surge_cooldown = {"up": None, "down": None}
+market_levels_notified = set()
+
 morning_scan_done_date = None
 heartbeat_done_date = None
 rank_error_notified = False
@@ -121,9 +134,7 @@ def to_valid_float(val):
 
 
 def get_market_hot_stocks(top_n: int = 45) -> tuple:
-    """
-    透過證交所（TWSE）與櫃買中心（TPEx）官方 OpenAPI 抓取前一交易日成交量排行
-    """
+    """透過證交所（TWSE）與櫃買中心（TPEx）官方 OpenAPI 抓取前一交易日成交量排行"""
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -135,7 +146,6 @@ def get_market_hot_stocks(top_n: int = 45) -> tuple:
     tse_ranked = []
     otc_ranked = []
 
-    # 1. 上市 (TWSE) 官方 OpenAPI：每日收盤行情
     try:
         twse_url = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
         resp = requests.get(twse_url, headers=headers, timeout=20)
@@ -158,7 +168,6 @@ def get_market_hot_stocks(top_n: int = 45) -> tuple:
         errors.append(f"TWSE 例外: {type(e).__name__}")
         log(f"TWSE OpenAPI 抓取失敗: {e}")
 
-    # 2. 上櫃 (TPEx) 官方 OpenAPI：每日收盤行情
     try:
         tpex_url = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"
         resp = requests.get(tpex_url, headers=headers, timeout=20)
@@ -208,11 +217,107 @@ def create_twse_session() -> requests.Session:
     return session
 
 
+def get_market_index_quote(session: requests.Session):
+    """抓取加權指數即時報價（tse_t00.tw）"""
+    url = f"https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch={MARKET_SYMBOL}&json=1&delay=0"
+    for attempt in range(2):
+        try:
+            resp = session.get(url, timeout=15)
+            if resp.status_code == 200:
+                data = resp.json()
+                items = data.get("msgArray", [])
+                if items:
+                    item = items[0]
+                    price = to_valid_float(item.get("z"))
+                    prev_close = to_valid_float(item.get("y"))
+                    if price is not None and prev_close is not None:
+                        diff = price - prev_close
+                        pct = (diff / prev_close) * 100
+                        return {
+                            "price": round(price, 2),
+                            "prev_close": round(prev_close, 2),
+                            "diff": round(diff, 2),
+                            "pct": round(pct, 2),
+                        }
+        except Exception as e:
+            if attempt == 0:
+                time.sleep(1.0)
+            else:
+                log(f"加權指數抓取異常: {e}")
+    return None
+
+
+def monitor_market_index(session: requests.Session, now: datetime) -> int:
+    """模組 E：大盤大漲/大跌與盤中急拉/急殺監控"""
+    idx = get_market_index_quote(session)
+    if not idx:
+        return 0
+
+    price = idx["price"]
+    diff = idx["diff"]
+    pct = idx["pct"]
+    alerts_sent = 0
+
+    # 1. 檢查整數點位大漲 / 大跌門檻（每日每個關卡通知一次）
+    for lvl in MARKET_BIG_UP_LEVELS:
+        if diff >= lvl and lvl not in market_levels_notified:
+            market_levels_notified.add(lvl)
+            alerts_sent += 1
+            send_telegram_msg(
+                f"🚀 *大盤大漲突破 +{lvl} 點* ({now.strftime('%H:%M:%S')})\n"
+                f"加權指數：`{price}` ({diff:+.2f} 點 / `{pct:+.2f}%`)\n"
+                "💡 盤勢偏多，留意權值股與強勢族群是否維持高檔不墜。"
+            )
+
+    for lvl in MARKET_BIG_DOWN_LEVELS:
+        if diff <= lvl and lvl not in market_levels_notified:
+            market_levels_notified.add(lvl)
+            alerts_sent += 1
+            send_telegram_msg(
+                f"📉 *大盤重挫跌破 {lvl} 點* ({now.strftime('%H:%M:%S')})\n"
+                f"加權指數：`{price}` ({diff:+.2f} 點 / `{pct:+.2f}%`)\n"
+                "⚠️ 系統性賣壓加重，做多當沖務必嚴守停損，避免逆勢攤平！"
+            )
+
+    # 2. 檢查短線急拉 / 急殺（比較約 4~6 分鐘前）
+    if len(market_history) >= 2:
+        # 優先拿最早一筆（最多 4 輪前，時間跨度約 4~6 分鐘）比對斜率
+        oldest = market_history[0]
+        elapsed_sec = (now - oldest["ts"]).total_seconds()
+        if 60 <= elapsed_sec <= 600:
+            delta_pts = price - oldest["price"]
+            mins = round(elapsed_sec / 60, 1)
+
+            if delta_pts >= MARKET_SURGE_POINTS:
+                last_up = market_surge_cooldown["up"]
+                if not last_up or (now - last_up).total_seconds() >= MARKET_COOLDOWN_MINUTES * 60:
+                    market_surge_cooldown["up"] = now
+                    alerts_sent += 1
+                    send_telegram_msg(
+                        f"⚡ *大盤盤中急拉通知* ({now.strftime('%H:%M:%S')})\n"
+                        f"加權指數約 {mins} 分鐘內急拉 `+{delta_pts:.2f}` 點！\n"
+                        f"目前指數：`{price}` (當日 `{diff:+.2f}` 點 / `{pct:+.2f}%`)\n"
+                        "💡 可能有權值股集體點火，觀察強勢股與急拉股訊號。"
+                    )
+
+            elif delta_pts <= -MARKET_SURGE_POINTS:
+                last_down = market_surge_cooldown["down"]
+                if not last_down or (now - last_down).total_seconds() >= MARKET_COOLDOWN_MINUTES * 60:
+                    market_surge_cooldown["down"] = now
+                    alerts_sent += 1
+                    send_telegram_msg(
+                        f"🔻 *大盤盤中急殺警報* ({now.strftime('%H:%M:%S')})\n"
+                        f"加權指數約 {mins} 分鐘內急殺 `{delta_pts:.2f}` 點！\n"
+                        f"目前指數：`{price}` (當日 `{diff:+.2f}` 點 / `{pct:+.2f}%`)\n"
+                        "⚠️ 注意追高風險！手上有多單請檢查是否跌破均價線防守。"
+                    )
+
+    market_history.append({"ts": now, "price": price, "diff": diff})
+    return alerts_sent
+
+
 def get_realtime_quotes(ex_ch_list: list, session: requests.Session) -> tuple:
-    """
-    透過證交所 MIS 介面抓取即時報價
-    batch_size=15、timeout=20 秒、失敗重試 1 次，降低雲端 IP 逾時率。
-    """
+    """透過證交所 MIS 介面抓取個股即時報價"""
     results = []
     errors = []
     batch_size = 15
@@ -260,7 +365,6 @@ def get_realtime_quotes(ex_ch_list: list, session: requests.Session) -> tuple:
         if prev_close is None:
             continue
 
-        # 最新成交價若為 '-'，依序備援取試算價/委買第一檔/委賣第一檔
         price = to_valid_float(item.get("z"))
         if price is None:
             price = to_valid_float(item.get("pz"))
@@ -307,7 +411,7 @@ def get_realtime_quotes(ex_ch_list: list, session: requests.Session) -> tuple:
 
 
 def update_stock_history(df: pd.DataFrame, now: datetime):
-    """統一更新每檔股票的歷史快照（供模組 B、C、D 共用）"""
+    """統一更新每檔股票的歷史快照"""
     for _, row in df.iterrows():
         code = row["code"]
         price = row["price"]
@@ -452,7 +556,7 @@ def detect_intraday_ignition(df: pd.DataFrame, now: datetime) -> int:
 
 
 def detect_steady_accumulation(df: pd.DataFrame, now: datetime) -> int:
-    """模組 C：主力逐步進場／緩步墊高偵測（底底高＋站穩均價＋買盤遞增）"""
+    """模組 C：主力逐步進場／緩步墊高偵測"""
     steady_list = []
 
     for _, row in df.iterrows():
@@ -535,7 +639,7 @@ def detect_steady_accumulation(df: pd.DataFrame, now: datetime) -> int:
 
 
 def detect_oversold_rebound(df: pd.DataFrame, now: datetime) -> int:
-    """模組 D：跌深反彈偵測（不接飛刀，等低點反彈 >= 1.2% 且出量止跌才通知）"""
+    """模組 D：跌深反彈偵測"""
     rebound_list = []
 
     for _, row in df.iterrows():
@@ -620,7 +724,7 @@ def detect_oversold_rebound(df: pd.DataFrame, now: datetime) -> int:
 
 
 def main_loop():
-    """GitHub Actions 專用主控循環（四合一完全體）"""
+    """GitHub Actions 專用主控循環（五合一完全體：含大盤通知）"""
     global morning_scan_done_date, heartbeat_done_date
     global rank_error_notified, quote_error_notified
 
@@ -633,12 +737,19 @@ def main_loop():
 
     # 盤後手動測試模式
     if start_now.time() > dt_time(13, 30):
-        log("目前時間已超過 13:30 收盤，執行官方 OpenAPI 與 MIS 連線快速測試。")
+        log("目前時間已超過 13:30 收盤，執行大盤指數、官方 OpenAPI 與 MIS 連線快速測試。")
         test_stocks, rank_err = get_market_hot_stocks(10)
         test_session = create_twse_session()
+        test_idx = get_market_index_quote(test_session)
         test_df, quote_err = get_realtime_quotes(test_stocks[:15], test_session)
+        idx_status = (
+            f"✅ {test_idx['price']} ({test_idx['diff']:+.2f} 點)"
+            if test_idx
+            else "⚠️ 未取得指數"
+        )
         status_lines = [
-            f"🤖 *雲端雷達連線測試 (四合一 OpenAPI 版)* ({start_now.strftime('%H:%M')})",
+            f"🤖 *雲端雷達連線測試 (五合一含大盤版)* ({start_now.strftime('%H:%M')})",
+            f"• 加權指數 (`tse_t00.tw`)：{idx_status}",
             f"• 熱門排行來源：{'⚠️ 部分異常（' + rank_err + '）' if rank_err else f'✅ 正常（取得 {len(test_stocks)} 檔熱門股）'}",
             f"• 證交所 MIS 報價：{'⚠️ ' + quote_err if quote_err else f'✅ 成功取得 {len(test_df)}/15 檔報價'}",
             "目前為非盤中時段，測試完成已自動結束。",
@@ -648,8 +759,8 @@ def main_loop():
 
     send_telegram_msg(
         f"🟢 *台股盤中雷達已於雲端啟動* ({start_now.strftime('%H:%M')})\n"
-        "來源：證交所/櫃買官方 OpenAPI 熱門池\n"
-        "模式：早盤掃描 ＋ 急拉點火 ＋ 主力緩步墊高 ＋ 跌深反彈"
+        "來源：加權指數 ＋ 證交所/櫃買官方 OpenAPI 熱門池\n"
+        "模式：早盤掃描 ＋ 急拉點火 ＋ 緩步墊高 ＋ 跌深反彈 ＋ 大盤通知"
     )
 
     hot_stocks, rank_err = get_market_hot_stocks(TOP_N_PER_MARKET)
@@ -664,6 +775,7 @@ def main_loop():
     ignited_total = 0
     accum_total = 0
     rebound_total = 0
+    market_alert_total = 0
 
     while True:
         now = get_tw_now()
@@ -673,6 +785,7 @@ def main_loop():
             log(f"[{now.strftime('%H:%M:%S')}] 台股已收盤，今日監控結束。")
             send_telegram_msg(
                 f"🏁 *今日盤中監控結束* ({now.strftime('%H:%M')})\n"
+                f"• 大盤急拉/急殺通知：`{market_alert_total}` 次\n"
                 f"• 急拉點火警報：`{ignited_total}` 次\n"
                 f"• 主力緩步墊高：`{accum_total}` 次\n"
                 f"• 跌深反彈通知：`{rebound_total}` 次\n"
@@ -684,6 +797,10 @@ def main_loop():
             log(f"[{now.strftime('%H:%M:%S')}] 等待 09:00 開盤中...")
             time.sleep(30)
             continue
+
+        # 模組 E：盤中優先監控大盤（09:00 ~ 13:25）
+        if dt_time(9, 0) <= cur_time <= dt_time(13, 25):
+            market_alert_total += monitor_market_index(session, now)
 
         valid_count = 0
         if hot_stocks:
@@ -702,11 +819,9 @@ def main_loop():
             else:
                 consecutive_empty_quotes = 0
 
-                # 統一寫入本輪快照，供模組 B、C、D 共同比對
                 if dt_time(9, 10) <= cur_time <= dt_time(12, 45):
                     update_stock_history(df, now)
 
-                # 模組 A：09:20 ~ 10:00 早盤例行掃描
                 if (
                     dt_time(9, 20) <= cur_time <= dt_time(10, 0)
                     and morning_scan_done_date != now.date()
@@ -714,28 +829,30 @@ def main_loop():
                     run_0920_morning_scan(df, now)
                     morning_scan_done_date = now.date()
 
-                # 模組 B：09:10 ~ 12:45 盤中急拉點火偵測
                 if dt_time(9, 10) <= cur_time <= dt_time(12, 45):
                     ignited_total += detect_intraday_ignition(df, now)
 
-                # 模組 C：09:20 ~ 12:45 主力逐步進場／緩步墊高偵測
                 if dt_time(9, 20) <= cur_time <= dt_time(12, 45):
                     accum_total += detect_steady_accumulation(df, now)
 
-                # 模組 D：09:15 ~ 12:30 跌深反彈搶價差偵測
                 if dt_time(9, 15) <= cur_time <= dt_time(12, 30):
                     rebound_total += detect_oversold_rebound(df, now)
 
-            # 11:00 ~ 11:15 心跳狀態回報
             if (
                 dt_time(11, 0) <= cur_time <= dt_time(11, 15)
                 and heartbeat_done_date != now.date()
             ):
                 heartbeat_done_date = now.date()
+                idx_line = (
+                    f"{market_history[-1]['price']} ({market_history[-1]['diff']:+.2f} 點)"
+                    if market_history
+                    else "暫無資料"
+                )
                 send_telegram_msg(
                     f"💓 *盤中雷達狀態回報* ({now.strftime('%H:%M')})\n"
+                    f"加權指數：`{idx_line}`\n"
                     f"有效報價：`{valid_count}/{len(hot_stocks)}` 檔 | 追蹤佇列：`{len(stock_history)}` 檔\n"
-                    f"今日已發警報：急拉 `{ignited_total}` / 緩步 `{accum_total}` / 反彈 `{rebound_total}` 次"
+                    f"今日通知：大盤 `{market_alert_total}` / 急拉 `{ignited_total}` / 緩步 `{accum_total}` / 反彈 `{rebound_total}`"
                 )
 
         log(
